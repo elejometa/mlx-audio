@@ -637,8 +637,26 @@ class Model(nn.Module):
                 done[i] = is_final
                 yield i, a.astype(np.float32), is_final
 
+    def _cached_ref_codes(self, ref_audio, device: str):
+        """encode_reference_audio is ~160 ms and identical for a given voice
+        clip; memoise it. Keyed by the ref path (str) when possible, else the
+        object id. Bounded to the last 8 distinct refs."""
+        key = ref_audio if isinstance(ref_audio, str) else id(ref_audio)
+        cache = getattr(self, "_ref_code_cache", None)
+        if cache is None:
+            cache = {}
+            self._ref_code_cache = cache
+        if key in cache:
+            return cache[key]
+        codes = self.encode_reference_audio(
+            ref_audio, num_quantizers=self.config.n_vq, device=device)
+        if len(cache) >= 8:
+            cache.pop(next(iter(cache)))
+        cache[key] = codes
+        return codes
+
     def generate_batch_stream_live(
-        self, texts, ref_audio, *, max_tokens: int = 375, decode_every: int = 12,
+        self, texts, ref_audio, *, max_tokens: int = 375, decode_every: int = 4,
         device: str = "cpu", **kwargs,
     ):
         """TRUE in-batch frame-level streaming (generator).
@@ -659,8 +677,7 @@ class Model(nn.Module):
             raise ValueError("Tokenizer is not initialized.")
         from mlx_audio.tts.models.moss_tts_nano.text import lightweight_normalize_text
 
-        codes = self.encode_reference_audio(
-            ref_audio, num_quantizers=self.config.n_vq, device=device)
+        codes = self._cached_ref_codes(ref_audio, device)
         id_batches, mask_batches = [], []
         for text in texts:
             ids, mask = self.build_inference_input_ids(
