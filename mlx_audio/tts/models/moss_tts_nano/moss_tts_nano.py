@@ -637,6 +637,148 @@ class Model(nn.Module):
                 done[i] = is_final
                 yield i, a.astype(np.float32), is_final
 
+    def generate_batch_stream_live(
+        self, texts, ref_audio, *, max_tokens: int = 375, decode_every: int = 12,
+        device: str = "cpu", **kwargs,
+    ):
+        """TRUE in-batch frame-level streaming (generator).
+
+        Unlike generate_batch_stream (which generates ALL frames first, then
+        streams the decode — so TTFB = full generation time), this interleaves
+        generation and decode: every `decode_every` AR steps it decodes the
+        newly-generated frames for each active sequence and yields them. First
+        audio therefore arrives after ~decode_every frames are generated
+        (~200 ms) instead of after the whole sentence.
+
+        Yields (seq_idx, audio_chunk_np_float32, is_final). The AR loop is a
+        line-for-line copy of generate_audio_token_ids_batch (proven correct);
+        only the per-block incremental decode + yield is added.
+        """
+        import numpy as np
+        if self.tokenizer is None:
+            raise ValueError("Tokenizer is not initialized.")
+        from mlx_audio.tts.models.moss_tts_nano.text import lightweight_normalize_text
+
+        codes = self.encode_reference_audio(
+            ref_audio, num_quantizers=self.config.n_vq, device=device)
+        id_batches, mask_batches = [], []
+        for text in texts:
+            ids, mask = self.build_inference_input_ids(
+                text=lightweight_normalize_text(text), tokenizer=self.tokenizer,
+                mode="voice_clone", prompt_text=None, prompt_audio_codes=codes)
+            id_batches.append(ids); mask_batches.append(mask)
+        prompt_input_ids, attention_mask = self._left_pad_inference_batch(
+            id_batches, mask_batches)
+
+        B = int(prompt_input_ids.shape[0])
+        slot = self.config.audio_assistant_slot_token_id
+        effective_nq = self._resolve_nq(None)
+        cache = self.transformer.make_cache()
+        current_model_input_ids = prompt_input_ids
+        current_attention_mask = attention_mask.astype(mx.bool_)
+        generated_frames: list = []        # list of [B, n_vq] per step
+
+        active = np.ones(B, dtype=bool)
+        max_nf = int(max_tokens)
+        lengths = np.full(B, max_nf, dtype=np.int64)
+
+        tok = self._ensure_audio_tokenizer(device=device)
+        decoders = [tok.make_streaming_decoder(num_quantizers=self.config.n_vq)
+                    for _ in range(B)]
+        emitted = [0] * B          # frames already decoded+emitted per seq
+        done_emit = [False] * B
+
+        def _decode_and_yield(i, upto, is_final):
+            """Decode frames[emitted[i]:upto] for seq i, yield the chunk."""
+            if upto <= emitted[i]:
+                if is_final and not done_emit[i]:
+                    done_emit[i] = True
+                    yield i, np.zeros((0,), dtype=np.float32), True
+                return
+            block = mx.stack(generated_frames[emitted[i]:upto], axis=1)[i]  # [n, C]
+            audio = decoders[i].decode_frames(block)
+            a = np.asarray(audio)
+            a = a.mean(axis=1) if a.ndim == 2 else a
+            emitted[i] = upto
+            if is_final:
+                done_emit[i] = True
+            yield i, a.astype(np.float32), is_final
+
+        for step in range(max_nf):
+            global_outputs = self.transformer(
+                inputs_embeds=self._build_inputs_embeds(current_model_input_ids),
+                attention_mask=current_attention_mask, cache=cache)
+            global_hidden = global_outputs[:, -1, :]
+            local_inputs_embeds = global_hidden[:, None, :]
+            local_outputs = self.local_transformer(inputs_embeds=local_inputs_embeds)
+            local_hidden = local_outputs[:, -1, :]
+            text_logits = self._text_lm_head(local_hidden)
+            next_text_token = sample_assistant_text_token(
+                text_logits, audio_assistant_slot_token_id=slot,
+                audio_end_token_id=self.config.audio_end_token_id,
+                do_sample=bool(kwargs.get("do_sample", True)),
+                temperature=float(kwargs.get("text_temperature", 1.0)),
+                top_k=int(kwargs.get("text_top_k", 50)),
+                top_p=float(kwargs.get("text_top_p", 1.0)))
+            mx.eval(next_text_token)
+            ntt = np.asarray(next_text_token).reshape(-1)
+            just_done = active & (ntt != slot)
+            for i in np.nonzero(just_done)[0]:
+                lengths[i] = step
+                # flush this seq's remaining frames as its final chunk
+                yield from _decode_and_yield(int(i), step, True)
+            active = active & (ntt == slot)
+            if not active.any():
+                break
+
+            current_local_input = self.transformer.wte(next_text_token)
+            frame_tokens: list = []
+            history = mx.stack(generated_frames, axis=1) if generated_frames else None
+            for channel_index in range(effective_nq):
+                local_inputs_embeds = mx.concatenate(
+                    [local_inputs_embeds, current_local_input[:, None, :]], axis=1)
+                local_outputs = self.local_transformer(inputs_embeds=local_inputs_embeds)
+                local_hidden = local_outputs[:, -1, :]
+                channel_logits = self._audio_lm_head(local_hidden, channel_index)
+                previous_tokens = None if history is None else history[:, :, channel_index]
+                channel_token = sample_next_token(
+                    channel_logits, do_sample=bool(kwargs.get("do_sample", True)),
+                    temperature=float(kwargs.get("audio_temperature", kwargs.get("temperature", 0.8))),
+                    top_k=int(kwargs.get("audio_top_k", kwargs.get("top_k", 25))),
+                    top_p=float(kwargs.get("audio_top_p", kwargs.get("top_p", 0.95))),
+                    previous_token_ids=previous_tokens,
+                    repetition_penalty=float(kwargs.get("audio_repetition_penalty",
+                                                        kwargs.get("repetition_penalty", 1.2))))
+                frame_tokens.append(channel_token)
+                current_local_input = self.audio_embeddings[channel_index](channel_token)
+
+            frame = mx.stack(frame_tokens, axis=-1)
+            if effective_nq < self.config.n_vq:
+                pad = mx.full((frame.shape[0], self.config.n_vq - effective_nq),
+                              self.config.audio_pad_token_id, dtype=mx.int32)
+                frame = mx.concatenate([frame, pad], axis=-1)
+            generated_frames.append(frame)
+
+            text_column = mx.full((frame.shape[0], 1, 1), slot, dtype=mx.int32)
+            next_row = mx.concatenate([text_column, frame[:, None, :]], axis=-1)
+            current_model_input_ids = next_row
+            current_attention_mask = mx.concatenate(
+                [current_attention_mask, mx.ones((frame.shape[0], 1), dtype=mx.bool_)], axis=1)
+            mx.eval(frame)
+
+            # every decode_every steps, emit a chunk for each still-active seq
+            n_frames = len(generated_frames)
+            if n_frames % decode_every == 0:
+                for i in range(B):
+                    if active[i] and not done_emit[i]:
+                        yield from _decode_and_yield(i, n_frames, False)
+
+        # max_new_frames reached: flush any remaining frames for active seqs
+        n_frames = len(generated_frames)
+        for i in range(B):
+            if not done_emit[i]:
+                yield from _decode_and_yield(i, n_frames, True)
+
     def generate_batch(self, texts, ref_audio, *, max_tokens: int = 375, **kwargs):
         """Synthesize a LIST of texts in one batched forward pass, sharing the
         same reference voice. Returns a list of mx.array audio waveforms
